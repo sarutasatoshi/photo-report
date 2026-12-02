@@ -115,6 +115,10 @@
           font-family:"Hiragino Kaku Gothic ProN","MS PGothic","Yu Gothic",sans-serif; font-size:calc(var(--u) * 4.6); }
   .site .lb { font-size:calc(var(--u) * 3.6); color:#333; }
   .site .faint { color:#a0a8b0; }
+  .qsel { display:flex; gap:8px; margin:0 0 10px; }
+  .qsel label { flex:1; margin:0; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:#fff; font-weight:600; font-size:14px; }
+  .qsel label:has(input:checked) { border-color:var(--accent); background:#eaf4ef; }
+  .qsel .desc { display:block; font-weight:normal; font-size:11px; color:#6a757f; margin-top:2px; }
   .tap { cursor:pointer; -webkit-tap-highlight-color:rgba(47,125,91,.15); }
   .ph-hint { color:#8a959f; font-size:calc(var(--u) * 4.6); text-align:center; white-space:pre-line; line-height:1.5; }
   .tx-hint { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; white-space:pre-line;
@@ -199,8 +203,12 @@
     <div class="mhead"><h3 style="text-align:left">メニュー</h3><button class="btn" id="menuClose" style="width:auto;margin:0">✕ 閉じる</button></div>
     <section>
       <h2>出力</h2>
+      <div class="qsel" id="qSel">
+        <label><input type="radio" name="qual" value="light"> 送る用（軽い）<span class="desc">メール・LINE向け。見た目はほぼ同じ</span></label>
+        <label><input type="radio" name="qual" value="fine"> 保存用（きれい）<span class="desc">写真を大きく拡大したいとき</span></label>
+      </div>
       <button class="btn" id="outXlsx">📊 Excelファイル（.xlsx）<span class="desc">報告書と同じレイアウト。あとで編集できます</span></button>
-      <button class="btn" id="outPdf">📄 PDF（提出用）<span class="desc">印刷画面から保存します。LINEで送るときもこちら</span></button>
+      <button class="btn" id="outPdf">📄 PDF（提出用）<span class="desc">どの端末でも同じ見た目。LINEで送るときもこちら</span></button>
     </section>
     <section>
       <h2>報告書の情報</h2>
@@ -247,7 +255,7 @@
 <div class="modal" id="ready" hidden>
   <div class="modal-body small">
     <h3 id="readyTitle"></h3>
-    <p id="readyMsg"></p>
+    <p id="readyMsg" style="white-space:pre-line"></p>
     <div class="row">
       <button class="btn primary" id="readyMain"></button>
       <button class="btn" id="readyDl">ダウンロード</button>
@@ -946,7 +954,7 @@ function makeStyles() {
     },
   };
 }
-async function buildXlsx() {
+async function buildXlsx(Q = qual()) {
   const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
   const NSR = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
   const HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
@@ -1021,8 +1029,8 @@ async function buildXlsx() {
       }
       if (!p || !p.blob) continue;
       // 写真：枠の中央に収め、Excelと同じ twoCellAnchor 形式で配置
-      const cv = await compose(p, 1600);
-      const bytes = new Uint8Array(await (await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85))).arrayBuffer());
+      const cv = await compose(p, Q.px);
+      const bytes = new Uint8Array(await (await new Promise(r => cv.toBlob(r, 'image/jpeg', Q.q))).arrayBuffer());
       imgNo++; media.push({ name: `xl/media/image${imgNo}.jpeg`, data: bytes });
       const k = Math.min((BOX_W - 16) / cv.width, (BOX_H - 16) / cv.height);
       const w = Math.round(cv.width * k), h = Math.round(cv.height * k);
@@ -1104,18 +1112,91 @@ function fileBaseName() {
   return `${d}_${t}`;
 }
 
-/* ================= PDF（印刷） ================= */
-async function buildPrint() {
-  const root = $('#print'); root.innerHTML = '';
-  const jobs = [];
-  outPageIdx().forEach((pi, i) => {
-    root.appendChild(pageEl(pi, false, (p, im) => jobs.push(compose(p, 1400).then(cv => {
-      im.src = cv.toDataURL('image/jpeg', 0.85);
-      return im.decode ? im.decode().catch(() => {}) : null;
-    })), i === 0));
-  });
-  await Promise.all(jobs);
+/* ================= 画質（送る用／保存用） =================
+   報告書の写真の枠は印刷で横9cmほど。送る用の1000pxでも約280dpiあり、見た目はほとんど変わらない */
+const QUALS = {
+  light: { px: 1000, q: 0.72, dpi: 110, pq: 0.72 },   // 送る用（軽い）
+  fine:  { px: 1600, q: 0.85, dpi: 170, pq: 0.85 },   // 保存用（きれい）
+};
+const qual = () => QUALS[cfg.quality] || QUALS.light;
+const BIG_MB = 10; // これを超えたらメールで送れないことがあるとお知らせ
+
+/* ================= PDF（アプリの中で直接作る） =================
+   画面の報告書ページ（.page と同じ寸法・mm）をそのままキャンバスに描き、1ページ1枚の画像としてPDFにする */
+const PDF_FONT = '"Hiragino Kaku Gothic ProN","Hiragino Sans","MS PGothic","Yu Gothic","Meiryo",sans-serif';
+const A4 = { w: 210, h: 297, ml: 20, mt: 5 };  // 印刷と同じ余白（左20mm・上5mm）
+async function renderPdfPage(pi, first, Q) {
+  const k = Q.dpi / 25.4;                       // 1mm あたりのピクセル
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(A4.w * k); cv.height = Math.round(A4.h * k);
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+  g.scale(k, k); g.translate(A4.ml, A4.mt);
+  const line = (x1, y1, x2, y2, w, color) => { g.strokeStyle = color; g.lineWidth = w; g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); };
+  // 文字：幅に入らないときは小さくする（画面では切れて見えなくなる所も、PDFでは全部読めるように）
+  const text = (t, cx, cy, maxW, size, align = 'center', color = '#000') => {
+    if (!t) return;
+    let s = size; g.font = `${s}px ${PDF_FONT}`;
+    const w = g.measureText(t).width; if (w > maxW) { s = s * maxW / w; g.font = `${s}px ${PDF_FONT}`; }
+    g.fillStyle = color; g.textAlign = align; g.textBaseline = 'middle'; g.fillText(t, cx, cy);
+  };
+  let y = 0;
+  if (first) {  // 現場名の行（高さ6mm、下線）
+    g.font = `3.6px ${PDF_FONT}`; const lw = g.measureText('現場名').width;
+    text('現場名', 1, 4, 20, 3.6, 'left', '#333');
+    text(meta.site || '', 1 + lw + 3, 3.8, 180 - lw - 5, 4.6, 'left');
+    line(0, 6, 180, 6, 0.35, '#555');
+    y = 9;
+  }
+  for (let b = 0; b < PER_PAGE; b++, y += 91) {
+    const p = bySlot(pi * PER_PAGE + b);
+    // 写真の枠（122×88mm）
+    g.strokeStyle = '#888'; g.lineWidth = 0.3; g.strokeRect(0.15, y + 0.15, 121.7, 87.7);
+    if (p && p.blob) {
+      const im = await compose(p, Q.px);
+      const s = Math.min(119 / im.width, 85 / im.height), w = im.width * s, h = im.height * s;
+      g.drawImage(im, (122 - w) / 2, y + (88 - h) / 2, w, h);
+    }
+    // 右の欄（幅55.5mm、作業名1.79行分＋9行）
+    const x = 124.5, W = 55.5, u = 88 / 10.79;
+    g.strokeStyle = '#555'; g.lineWidth = 0.35; g.strokeRect(x, y, W, 88);
+    const tl = titleLayout(p ? p.title : '');
+    const cells = p ? [jpDate(meta.date), p.loc || '', ...descLines(p)] : Array(DESC_LINES + 2).fill('');
+    // 作業名（複数行は中央ぞろえ）
+    const tls = tl.text ? tl.text.split('\n') : [], fs = tl.small ? 3.2 : 4.2, lh = fs * 1.25;
+    tls.forEach((t, i) => text(t, x + W / 2, y + u * 1.79 / 2 + (i - (tls.length - 1) / 2) * lh, W - 2, fs));
+    cells.forEach((t, i) => {
+      const ry = y + u * (1.79 + i);
+      line(x, ry, x + W, ry, i === 0 ? 0.35 : 0.25, i === 0 ? '#555' : '#808080');
+      text(t, x + W / 2, ry + u / 2, W - 2, i === 0 ? 3.7 : 3.2);
+    });
+  }
+  return cv;
 }
+async function buildPdf(Q = qual()) {
+  const idx = outPageIdx(), chunks = [], offs = []; let pos = 0;
+  const add = x => { const u = typeof x === 'string' ? enc.encode(x) : x; chunks.push(u); pos += u.length; };
+  const obj = (n, body) => { offs[n] = pos; add(`${n} 0 obj\n`); (Array.isArray(body) ? body : [body]).forEach(add); add('\nendobj\n'); };
+  add(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x34, 0x0A, 0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A])); // %PDF-1.4
+  const n = idx.length, W = 595.28, H = 841.89;
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, `<< /Type /Pages /Kids [${idx.map((_, i) => `${3 + i * 3} 0 R`).join(' ')}] /Count ${n} >>`);
+  for (let i = 0; i < n; i++) {
+    const cv = await renderPdfPage(idx[i], i === 0, Q), pn = 3 + i * 3;
+    const jpg = new Uint8Array(await (await new Promise(r => cv.toBlob(r, 'image/jpeg', Q.pq))).arrayBuffer());
+    const content = `q ${W} 0 0 ${H} 0 0 cm /Im0 Do Q`;
+    obj(pn, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im0 ${pn + 2} 0 R >> >> /Contents ${pn + 1} 0 R >>`);
+    obj(pn + 1, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    obj(pn + 2, [`<< /Type /XObject /Subtype /Image /Width ${cv.width} /Height ${cv.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`, jpg, '\nendstream']);
+    cv.width = cv.height = 0; // 携帯のメモリを早めに空ける
+  }
+  const total = 3 + n * 3, xref = pos;
+  let x = `xref\n0 ${total}\n0000000000 65535 f \n`;
+  for (let i = 1; i < total; i++) x += String(offs[i]).padStart(10, '0') + ' 00000 n \n';
+  add(x + `trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(chunks, { type: 'application/pdf' });
+}
+window.buildPdf = buildPdf; window.renderPdfPage = renderPdfPage; // 動作確認用
 
 /* ================= 出力 ================= */
 let readyFile = null;
@@ -1142,28 +1223,29 @@ function canOutput() {
   if (outPageIdx().length) return true;
   toast('写真やコメントがまだありません'); return false;
 }
-$('#outXlsx').addEventListener('click', async () => {
+// できたファイルの大きさと、大きすぎるときのお知らせ
+function sizeMsg(file) {
+  const mb = file.size / 1024 / 1024;
+  let m = `${file.name}（${mb.toFixed(1)}MB・${cfg.quality === 'fine' ? '保存用' : '送る用'}）`;
+  if (mb > BIG_MB) m += cfg.quality === 'fine'
+    ? `\n⚠ ${BIG_MB}MBを超えています。メールで送れないことがあります。メニューで「送る用（軽い）」を選んで作り直してください。`
+    : `\n⚠ ${BIG_MB}MBを超えています。メールで送れないことがあります。報告書を2つに分ける（複製して写真を分ける）か、LINEやドライブで送ってください。`;
+  return m;
+}
+async function makeOutput(kind) {
   if (!canOutput()) return;
-  $('#menu').hidden = true; busy(true, 'Excelを作成中…');
+  $('#menu').hidden = true;
+  const isPdf = kind === 'pdf';
+  busy(true, isPdf ? 'PDFを作成中…' : 'Excelを作成中…');
   try {
-    const blob = await buildXlsx();
-    const file = new File([blob], fileBaseName() + '.xlsx', { type: XLSX_MIME });
+    const blob = isPdf ? await buildPdf() : await buildXlsx();
+    const file = new File([blob], fileBaseName() + (isPdf ? '.pdf' : '.xlsx'), { type: isPdf ? 'application/pdf' : XLSX_MIME });
     markExported(); busy(false);
-    showReady('Excelができました', `${file.name}（${(file.size / 1024 / 1024).toFixed(1)}MB）`,
-      '共有・保存', () => shareFile(file), file);
-  } catch (e) { busy(false); alert('Excelの作成に失敗しました。\n' + e.message); }
-});
-$('#outPdf').addEventListener('click', async () => {
-  if (!canOutput()) return;
-  $('#menu').hidden = true; busy(true, 'PDF用の画面を準備中…');
-  try {
-    await buildPrint(); busy(false);
-    showReady('PDFの準備ができました', IS_ANDROID
-      ? '「印刷 / PDF保存」を押し、印刷画面の上のプリンター選びで「PDF形式で保存」を選んで、PDFのボタンを押してください。'
-      : '「印刷」を押し、印刷画面の共有ボタン（iPhone/iPad）または「PDFに保存」（パソコン）で保存してください。',
-      '印刷 / PDF保存', () => { $('#ready').hidden = true; markExported(); window.print(); }, null);
-  } catch (e) { busy(false); alert('PDFの準備に失敗しました。\n' + e.message); }
-});
+    showReady(isPdf ? 'PDFができました' : 'Excelができました', sizeMsg(file), '共有・保存', () => shareFile(file), file);
+  } catch (e) { busy(false); alert((isPdf ? 'PDF' : 'Excel') + 'の作成に失敗しました。\n' + e.message); }
+}
+$('#outXlsx').addEventListener('click', () => makeOutput('xlsx'));
+$('#outPdf').addEventListener('click', () => makeOutput('pdf'));
 $('#readyDl').addEventListener('click', () => readyFile && download(readyFile));
 $('#readyClose').addEventListener('click', () => { $('#ready').hidden = true; });
 
@@ -1191,6 +1273,10 @@ function bindMeta() {
   });
   $('#bUse').checked = cfg.board.use;
   $('#bUse').addEventListener('change', e => { cfg.board.use = e.target.checked; saveCfg(); applyBoardVisibility(); refreshAll(); });
+  document.querySelectorAll('input[name="qual"]').forEach(r => {
+    r.checked = r.value === (cfg.quality === 'fine' ? 'fine' : 'light');
+    r.addEventListener('change', () => { if (r.checked) { cfg.quality = r.value; saveCfg(); } });
+  });
   $('#sSave').checked = cfg.saveShot;
   $('#sSave').addEventListener('change', e => { cfg.saveShot = e.target.checked; saveCfg(); });
   applyBoardVisibility();
